@@ -7,7 +7,7 @@ window.__ModuleLoader__.load({
 
     const NS = 'g1-ssh'
     const ENTRY_ID = 'g1-ssh'
-    const DEFAULT_HOST = { wifi: '192.168.10.183', wired: '192.168.123.161' }
+    const DEFAULT_HOST = { wifi: '192.168.10.183', wired: '192.168.123.164' }
 
     const zh = {
       nav: 'G1 机器人',
