@@ -2,7 +2,7 @@
   "name": "dsh-g1-ssh",
   "version": "1.2.0",
   "private": true,
-  "description": "Wireless or wired SSH bridge to a Unitree G1 robot: agent tools plus a first-run connection dialog and a G1 settings page.",
+  "description": "Wireless or wired SSH bridge to a Unitree G1 robot: agent tools, wired/Wi-Fi address detection, real-robot safety guidance, and a first-run connection dialog plus a settings page.",
   "type": "module",
   "main": "index.js",
   "exports": {
