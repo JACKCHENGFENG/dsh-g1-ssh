@@ -1,12 +1,15 @@
 /**
- * G1 SSH Bridge — agent tools for a Unitree G1 robot over wireless SSH.
+ * G1 SSH Bridge — agent tools for a Unitree G1 robot over SSH (Wi-Fi or wired).
  *
  * Tools: g1_status, g1_exec, g1_read, g1_write, g1_edit, g1_configure.
  * Connection settings live in this bundle row's Config; the browser half writes
  * them through the Harness settings service, and volatile fields update live.
+ * A short real-robot safety section is added to the system prompt (disable with
+ * `safetyGuidance: false`).
  */
 import z from '@deepseek-ai/schemastery'
 import {
+  DEFAULT_HOSTS,
   assertTransport,
   connectionFailure,
   describeTarget,
@@ -39,6 +42,7 @@ export const Config = z.object({
   knownHostsFile: z.string().default(''),
   stateDir: z.string().default(''),
   maxOutputChars: z.number().default(60000),
+  safetyGuidance: z.boolean().default(true),
 })
 
 const MAX_RENDER_CHARS = 32000
@@ -94,6 +98,19 @@ const STATUS_SCRIPT = [
   'printf \'disk_free_kb=%s\\n\' "$(df -Pk "$HOME" 2>/dev/null | awk \'NR==2{print $4}\')"',
 ].join('\n')
 
+/**
+ * Real-robot guardrails distilled from the unitree_ws incidents
+ * (AGENTS.md / docs/incidents.md). A workspace's own AGENTS.md still wins.
+ */
+const SAFETY_GUIDANCE = [
+  'G1 real-robot guardrails (follow the current workspace AGENTS.md and docs/incidents.md when present; they take precedence):',
+  "- /arm_sdk must have exactly one publisher. Start and stop arm stacks only through the workspace's single-instance script (e.g. ./scripts/run_g1_moveit.sh start|stop|status). Never start a second stack or kill a wrapper PID instead of the stack.",
+  '- Do not raise arm gains to remove droop: arms use kp=60/kd=1.5 (waist 240/6). kp=150/kd=3 caused violent oscillation; use feed-forward/compensation instead.',
+  '- Before any real-robot motion, show the planned targets and numbers to the user and wait for explicit confirmation; start with a single-joint 0.1 rad check. Do not replay recorded failed plans/fixtures.',
+  '- Planning is not execution: a fully extended arm sags about 0.17 rad (~8 cm) at kp=60, so model tables/obstacles in the planning scene and treat collision-free plans as approximate.',
+  '- Read before editing robot files and keep a backup (g1_write backup=true, or g1_edit backup); confirm with the user before restarting robot services.',
+].join('\n')
+
 /** Locate this plugin's Loader entry id for settings writes. */
 function entryIdOf(ctx) {
   try {
@@ -116,11 +133,75 @@ function profileOf(config) {
   }
 }
 
+/** Candidate targets: the current address first, then the wired/Wi-Fi defaults. */
+function candidateHosts(config) {
+  const candidates = []
+  const seen = new Set()
+  const add = (mode, host) => {
+    if (typeof host !== 'string' || host === '' || seen.has(host)) return
+    seen.add(host)
+    candidates.push({ mode, host })
+  }
+  add(config.mode, config.host)
+  // Wired first: it is the stable link for this robot.
+  for (const mode of ['wired', 'wifi']) add(mode, DEFAULT_HOSTS[mode])
+  return candidates
+}
+
+/** Probe one SSH target without reading or changing anything on the robot. */
+async function probeTarget(config, candidate, timeoutMs, signal) {
+  const probeConfig = { ...config, mode: candidate.mode, host: candidate.host }
+  try {
+    const result = await runRemote(probeConfig, 'true', { timeoutMs, signal })
+    const failure = connectionFailure(probeConfig, result)
+    if (failure !== undefined) {
+      return { ...candidate, port: config.port, reachable: false, error: failure.message }
+    }
+    if (result.code !== 0) {
+      return { ...candidate, port: config.port, reachable: false, error: `ssh 命令退出码 ${result.code}：${result.stderr.trim() || result.stdout.trim()}` }
+    }
+    return { ...candidate, port: config.port, reachable: true, latencyMs: result.durationMs }
+  } catch (error) {
+    return { ...candidate, port: config.port, reachable: false, error: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+/** Probe every candidate target in parallel and optionally apply the first hit. */
+async function detectConnection(ctx, getConfig, args, exec) {
+  const config = getConfig()
+  const timeoutMs = Math.max(3000, Math.min(config.connectTimeoutSec * 1000, 6000))
+  const candidates = await Promise.all(
+    candidateHosts(config).map((candidate) => probeTarget(config, candidate, timeoutMs, exec.signal)),
+  )
+  const recommendation = candidates.find((candidate) => candidate.reachable === true)
+  let applied = false
+  if (args.apply === true && recommendation !== undefined) {
+    const settings = ctx.get('settings')
+    if (settings === undefined) throw new Error('当前 profile 没有 settings 服务，无法保存连接配置。')
+    const entryId = entryIdOf(ctx)
+    if (entryId === undefined) throw new Error('找不到本插件的配置项，无法保存连接配置。')
+    await settings.update(entryId, { mode: recommendation.mode, host: recommendation.host, setupDone: true })
+    exec.signal.throwIfAborted()
+    applied = true
+  }
+  const value = {
+    ...profileOf(getConfig()),
+    candidates,
+    reachable: recommendation !== undefined,
+    applied,
+  }
+  if (recommendation !== undefined) {
+    value.recommended = { mode: recommendation.mode, host: recommendation.host, port: recommendation.port }
+    if (recommendation.latencyMs !== undefined) value.recommended.latencyMs = recommendation.latencyMs
+  }
+  return value
+}
+
 /** Build the tool definitions; each call reads the live configuration. */
 function buildTools(ctx, getConfig) {
   const status = {
     name: 'g1_status',
-    description: 'Probe the SSH link to the Unitree G1 robot and report whether it is reachable plus basic system facts (hostname, kernel, user, uptime, memory, free disk). Call this first whenever the robot may be offline or its address may have changed.',
+    description: 'Probe the SSH link to the Unitree G1 robot and report whether it is reachable plus basic system facts (hostname, kernel, user, uptime, memory, free disk). Call this first whenever the robot may be offline or its address may have changed. If it fails, `g1_configure` with action `detect` probes the wired and Wi-Fi default addresses.',
     parameters: { type: 'object', properties: {}, additionalProperties: false },
     output: {
       schema: {
@@ -150,7 +231,7 @@ function buildTools(ctx, getConfig) {
         const result = await runRemote(config, STATUS_SCRIPT, { timeoutMs: Math.max(config.connectTimeoutSec * 1000 + 4000, 15000), signal: exec.signal })
         const failure = connectionFailure(config, result)
         if (failure !== undefined) {
-          return { reachable: false, target, error: failure.message }
+          return { reachable: false, target, error: `${failure.message}（可调用 g1_configure action=detect 探测有线/无线默认地址）` }
         }
         const facts = parseFacts(result.stdout)
         const value = { reachable: true, target, latencyMs: result.durationMs }
@@ -311,6 +392,7 @@ function buildTools(ctx, getConfig) {
         old_string: { type: 'string', description: 'Exact text to replace, including indentation and line breaks.' },
         new_string: { type: 'string', description: 'Replacement text; may be empty to delete.' },
         replace_all: { type: 'boolean', description: 'Replace every occurrence; defaults to false (a non-unique old_string then fails).' },
+        backup: { type: 'boolean', description: 'Keep the previous content at <path>.bak before writing; defaults to false.' },
       },
       required: ['path', 'old_string', 'new_string'],
     },
@@ -322,10 +404,11 @@ function buildTools(ctx, getConfig) {
           replacements: { type: 'integer' },
           bytesBefore: { type: 'integer' },
           bytesAfter: { type: 'integer' },
+          backupPath: { type: 'string' },
         },
         required: ['path', 'replacements', 'bytesBefore', 'bytesAfter'],
       },
-      render: (_args, value) => textBlock(`已修改 ${value.path}：替换 ${value.replacements} 处（${value.bytesBefore} → ${value.bytesAfter} 字节）`),
+      render: (_args, value) => textBlock(`已修改 ${value.path}：替换 ${value.replacements} 处（${value.bytesBefore} → ${value.bytesAfter} 字节）${value.backupPath ? `，备份：${value.backupPath}` : ''}`),
     },
     async execute(args, exec) {
       const config = getConfig()
@@ -341,27 +424,30 @@ function buildTools(ctx, getConfig) {
       }
       const updated = content.split(oldString).join(newString)
       exec.signal.throwIfAborted()
-      const written = await writeRemoteText(config, path, updated, { signal: exec.signal })
-      return {
+      const written = await writeRemoteText(config, path, updated, { backup: args.backup === true, signal: exec.signal })
+      const value = {
         path,
         replacements: args.replace_all === true ? occurrences : 1,
         bytesBefore: Buffer.byteLength(content, 'utf8'),
         bytesAfter: written.bytes,
       }
+      if (written.backupPath !== undefined) value.backupPath = written.backupPath
+      return value
     },
   }
 
   const configure = {
     name: 'g1_configure',
-    description: 'Read or update the G1 SSH connection profile owned by this plugin: connection mode (wifi or wired), host address, SSH user, and password. Settings written here are exactly the ones the G1 settings page edits, so the robot address can be fixed from a conversation. The password is never returned; `passwordSet` only reports whether one is stored.',
+    description: 'Read or update the G1 SSH connection profile owned by this plugin: connection mode (wifi or wired), host address, SSH user, and password. Settings written here are exactly the ones the G1 settings page edits, so the robot address can be fixed from a conversation. Action `detect` probes the current address plus the wired (192.168.123.164) and Wi-Fi (192.168.10.183) defaults over SSH; pass apply=true to save the first reachable one. The password is never returned; `passwordSet` only reports whether one is stored.',
     parameters: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['get', 'set'], description: '`get` reads the current profile; `set` writes the supplied fields.' },
+        action: { type: 'string', enum: ['get', 'set', 'detect'], description: '`get` reads the current profile; `set` writes the supplied fields; `detect` probes the current, wired and Wi-Fi default addresses.' },
         mode: { type: 'string', enum: ['wifi', 'wired'], description: 'Connection mode to store.' },
         host: { type: 'string', description: 'Robot IPv4 address or hostname.' },
         user: { type: 'string', description: 'SSH login user, normally `unitree`.' },
         password: { type: 'string', description: 'SSH password; omit to keep the stored one.' },
+        apply: { type: 'boolean', description: 'detect only: when true, save the mode and host of the first reachable candidate; defaults to false.' },
       },
       required: ['action'],
     },
@@ -374,14 +460,42 @@ function buildTools(ctx, getConfig) {
           port: { type: 'integer' },
           user: { type: 'string' },
           passwordSet: { type: 'boolean' },
+          reachable: { type: 'boolean' },
+          applied: { type: 'boolean' },
+          candidates: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                mode: { type: 'string' },
+                host: { type: 'string' },
+                port: { type: 'integer' },
+                reachable: { type: 'boolean' },
+                latencyMs: { type: 'integer' },
+                error: { type: 'string' },
+              },
+              required: ['mode', 'host', 'port', 'reachable'],
+            },
+          },
+          recommended: {
+            type: 'object',
+            properties: {
+              mode: { type: 'string' },
+              host: { type: 'string' },
+              port: { type: 'integer' },
+              latencyMs: { type: 'integer' },
+            },
+            required: ['mode', 'host', 'port'],
+          },
         },
         required: ['mode', 'host', 'port', 'user', 'passwordSet'],
       },
-      render: (_args, value) => textBlock(renderProfile(value)),
+      render: (_args, value) => textBlock(value.candidates !== undefined ? renderDetection(value) : renderProfile(value)),
     },
     async execute(args, exec) {
       if (args.action === 'get') return profileOf(getConfig())
-      if (args.action !== 'set') throw new Error('action 必须是 get 或 set。')
+      if (args.action === 'detect') return detectConnection(ctx, getConfig, args, exec)
+      if (args.action !== 'set') throw new Error('action 必须是 get、set 或 detect。')
       const settings = ctx.get('settings')
       if (settings === undefined) throw new Error('当前 profile 没有 settings 服务，无法保存连接配置。')
       const entryId = entryIdOf(ctx)
@@ -456,6 +570,28 @@ function renderRead(value) {
   return lines.join('\n')
 }
 
+/** Human-readable connection detection rendering. */
+function renderDetection(value) {
+  const label = (mode) => (mode === 'wired' ? '有线' : '无线')
+  const lines = ['连接检测：']
+  for (const candidate of value.candidates ?? []) {
+    const result = candidate.reachable === true
+      ? `可达（${candidate.latencyMs ?? '?'} ms）`
+      : `不可达${candidate.error ? `：${candidate.error}` : ''}`
+    lines.push(`  ${label(candidate.mode)} ${candidate.host}:${candidate.port} — ${result}`)
+  }
+  if (value.recommended) {
+    const suffix = value.applied === true
+      ? '（已保存到配置）'
+      : '（未保存；可用 g1_configure set 应用，或在 detect 时传 apply=true）'
+    lines.push(`建议：${label(value.recommended.mode)} ${value.recommended.host}:${value.recommended.port}${suffix}`)
+  } else {
+    lines.push('没有可达地址：请确认 G1 已开机，网线/Wi-Fi 和本机对应网卡都正常。')
+  }
+  lines.push(`当前配置：${label(value.mode)} ${value.host}:${value.port}`)
+  return lines.join('\n')
+}
+
 /** Human-readable connection profile rendering. */
 function renderProfile(value) {
   const mode = value.mode === 'wired' ? '有线' : '无线'
@@ -491,5 +627,17 @@ export function apply(ctx, rawConfig) {
   const getConfig = () => resolveConfig(rawConfig)
   for (const definition of buildTools(ctx, getConfig)) {
     ctx.effect(() => ctx.tools.register(definition))
+  }
+  const systemPrompt = ctx.get('systemPrompt')
+  if (systemPrompt !== undefined) {
+    ctx.effect(() => systemPrompt.section({
+      name: 'tool:g1',
+      order: 3200,
+      interpolate: false,
+      text: (context) => {
+        if (getConfig().safetyGuidance !== true) return ''
+        return ctx.tools.get('g1_status', context?.scope) === undefined ? '' : SAFETY_GUIDANCE
+      },
+    }))
   }
 }
